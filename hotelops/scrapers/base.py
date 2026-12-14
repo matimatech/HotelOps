@@ -6,12 +6,14 @@ kolom metadata yang ditambahkan CLI (scraped_at, run_id, source_file).
 
 from __future__ import annotations
 
+import inspect
 import logging
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime
 from pathlib import Path
 from typing import Callable, Iterator
+from uuid import uuid4
 
 from playwright.sync_api import Page, sync_playwright
 from playwright_stealth import Stealth
@@ -38,6 +40,9 @@ BRONZE_COLUMNS: tuple[str, ...] = (
     "check_in_date",
     "check_out_date",
 )
+
+META_COLUMNS: tuple[str, ...] = ("scraped_at", "run_id", "source_file")
+OUTPUT_COLUMNS: tuple[str, ...] = BRONZE_COLUMNS + META_COLUMNS
 
 REQUIRED_KEYS = ("platform", "platform_hotel_id", "hotel_name", "final_price")
 
@@ -153,6 +158,33 @@ def debug_dump(page: Page, platform: str, tag: str) -> Path:
     return html_path
 
 
+def stamp_meta(rows: list[dict], *, run_id: str, scraped_at: str, source_file: str) -> list[dict]:
+    for row in rows:
+        row.setdefault("scraped_at", scraped_at)
+        row.setdefault("run_id", run_id)
+        row.setdefault("source_file", source_file)
+    return rows
+
+
+def _call_scrape_fn(
+    scrape_fn: Callable[..., list[dict]],
+    q: SearchQuery,
+    *,
+    headless: bool,
+    max_pages: int | None,
+    on_rows: Callable[[list[dict]], None] | None,
+) -> list[dict]:
+    kwargs = {"headless": headless, "max_pages": max_pages}
+    if on_rows is not None:
+        try:
+            params = inspect.signature(scrape_fn).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "on_rows" in params:
+            kwargs["on_rows"] = on_rows
+    return scrape_fn(q, **kwargs) or []
+
+
 def run_scraper(
     platform: str,
     scrape_fn: Callable[..., list[dict]],
@@ -160,18 +192,67 @@ def run_scraper(
     *,
     headless: bool,
     max_pages: int | None,
+    run_id: str | None = None,
+    source_file: str | None = None,
+    on_rows: Callable[[list[dict]], None] | None = None,
 ) -> list[dict]:
-    """Jalankan scrape_fn lewat kontrak: validasi, hitung skip, raise bila kosong."""
-    raw_rows = scrape_fn(q, headless=headless, max_pages=max_pages)
+    """Jalankan scrape_fn lewat kontrak: validasi, hitung skip, raise bila kosong.
 
+    Jika scrape_fn menerima argumen `on_rows`, baris tervalidasi akan di-stream
+    per batch (mitigasi kehilangan data saat crash). Metadata run distempel saat validasi.
+    """
+    run_id = run_id or str(uuid4())
+    scraped_at = datetime.now().isoformat(timespec="seconds")
+    source_file = source_file or ""
     rows: list[dict] = []
     skipped: dict[str, int] = {}
-    for raw in raw_rows:
-        try:
-            rows.append(validate_row(raw))
-        except (ValueError, TypeError) as exc:
-            reason = str(exc) or "invalid"
-            skipped[reason] = skipped.get(reason, 0) + 1
+    seen: set[tuple] = set()
+
+    def _accept(raw_rows: list[dict]) -> list[dict]:
+        accepted: list[dict] = []
+        for raw in raw_rows:
+            try:
+                row = validate_row(raw)
+            except (ValueError, TypeError) as exc:
+                reason = str(exc) or "invalid"
+                skipped[reason] = skipped.get(reason, 0) + 1
+                continue
+            key = (row["platform"], row["platform_hotel_id"], str(row["check_in_date"]), str(row["check_out_date"]))
+            if key in seen:
+                skipped["duplikat"] = skipped.get("duplikat", 0) + 1
+                continue
+            seen.add(key)
+            row["scraped_at"] = scraped_at
+            row["run_id"] = run_id
+            row["source_file"] = source_file
+            accepted.append(row)
+        rows.extend(accepted)
+        if on_rows is not None and accepted:
+            on_rows(list(accepted))
+        return accepted
+
+    # Deteksi apakah scraper mendukung streaming callback.
+    supports_stream = False
+    try:
+        supports_stream = "on_rows" in inspect.signature(scrape_fn).parameters
+    except (TypeError, ValueError):
+        supports_stream = False
+
+    raw_rows = _call_scrape_fn(
+        scrape_fn, q, headless=headless, max_pages=max_pages, on_rows=_accept if (on_rows and supports_stream) else None
+    )
+
+    # Scraper lama (tanpa on_rows) mengembalikan list: validasi+flush di sini.
+    if raw_rows and not (on_rows and supports_stream):
+        _accept(raw_rows)
+    elif raw_rows and on_rows and supports_stream:
+        # Scraper streaming sudah memanggil callback; terima sisa yang belum terlihat.
+        fresh = [
+            r for r in raw_rows
+            if (r.get("platform"), r.get("platform_hotel_id"), str(r.get("check_in_date")), str(r.get("check_out_date"))) not in seen
+        ]
+        if fresh:
+            _accept(fresh)
 
     print(f"[{platform}] rows_ok={len(rows)} rows_skipped={sum(skipped.values())}")
     for reason, count in sorted(skipped.items(), key=lambda kv: -kv[1]):

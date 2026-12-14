@@ -3,10 +3,13 @@ __pycache__/
 *.py[cod]
 data/
 outputs/
+
 *.db
+*.csv
 *.sqlite3
 *.duckdb
 *.duckdb.wal
+
 .env
 auth.json
 scrapers/cookies/
