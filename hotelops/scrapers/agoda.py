@@ -3,17 +3,24 @@
 from __future__ import annotations
 
 import random
+import re
 from playwright.sync_api import Page
 
 from ..dates import fmt_iso
-from ..parse import parse_count, parse_price, parse_score, parse_stars
+from ..parse import (
+    clean_booking_url,
+    parse_count,
+    parse_price,
+    parse_review_block,
+    parse_score,
+    parse_stars_from_text,
+)
 from .base import (
     SearchQuery,
     SelectorError,
     browser_page,
     debug_dump,
     empty_row,
-    validate_row,
 )
 from .stealth import random_delay, simulate_human_mouse
 
@@ -22,19 +29,48 @@ BASE_URL = "https://www.agoda.com/id-id/"
 
 SEL_CARD = "li[data-selenium='hotel-item']"
 SEL_CARD_CONTENT = "[data-element-name='property-card-content']"
-SEL_NAME = ".ScreenReaderOnly__ScreenReaderOnlyStyled-sc-szxtre-0"
-SEL_AREA = "[data-selenium='area-city-text']"
-SEL_AREA_FULL = (
-    ".sc-aXZVg.Typographystyled__TypographyStyled-sc-1uoovui-0.ifcRDN.jUTNZD"
-    ".TextLink__TextStyled-sc-upxc4y-0.cTuyyX"
+SEL_NAME = (
+    "h3[data-selenium='hotel-name']",
+    "[data-selenium='hotel-name']",
+    "a[data-selenium='hotel-name']",
+    "[data-element-name='property-card-content'] h3",
+    "[class*='ScreenReaderOnly']",
 )
-SEL_STARS = "span"
-SEL_REVIEW = "[data-element-name='property-card-review'] p:last-child"
-SEL_SCORE = "[data-element-name='property-card-review'] span.iiiJNz"
-SEL_FINAL = "div[data-element-name='final-price'] span[data-selenium='display-price']"
-SEL_LIST = ("span[data-selenium='strike-price']", "s[data-selenium='display-price']")
-SEL_LINK = ("a[data-selenium='hotel-name']", "a[class='PropertyCard__Link']")
-SEL_IMAGE = "img[data-element-name='ssrweb-mosaicphotos']"
+SEL_AREA = (
+    "[data-selenium='area-city-text']",
+    "button[data-selenium='area-city-text']",
+    "[data-element-name='property-card-location']",
+)
+SEL_STARS = (
+    "[data-selenium='mosaic-hotel-rating']",
+    "[aria-label*='bintang']",
+    "[aria-label*='star']",
+    "span",
+)
+SEL_REVIEW_BLOCK = (
+    "[data-element-name='property-card-review']",
+    "[data-selenium='review-score']",
+)
+SEL_SCORE_DIRECT = (
+    "[data-element-name='property-card-review'] [data-element-name='review-score']",
+    "[data-element-name='review-score']",
+    "[data-selenium='review-score']",
+)
+SEL_FINAL = (
+    "div[data-element-name='final-price'] span[data-selenium='display-price']",
+    "[data-element-name='final-price'] [data-selenium='display-price']",
+    "span[data-selenium='display-price']",
+)
+SEL_LIST = (
+    "span[data-selenium='strike-price']",
+    "s[data-selenium='display-price']",
+    "[data-element-name='crossed-out-price']",
+    "[data-selenium='crossed-out-price']",
+    "div[data-element-name='final-price'] s",
+    "div[data-element-name='final-price'] del",
+)
+SEL_LINK = ("a[data-selenium='hotel-name']", "a[class='PropertyCard__Link']", "a[href*='/hotel/']")
+SEL_IMAGE = ("img[data-element-name='ssrweb-mosaicphotos']", "img[src*='agoda']", "img[src]")
 SEL_NEXT = "#paginationNext"
 SEL_CONTAINER = "div.container-agoda"
 SEL_EMPTY = (
@@ -45,6 +81,9 @@ SEL_CHECKIN_BOX = '[data-selenium="checkInBox"]'
 SEL_POPUP = ".Popup"
 SEL_POPUP_OCCUPANCY = ".Popup__content_Occupancy"
 SEL_SUBMIT = "xpath=//*[@id='Tabs-Container']/button//span[contains(text(),'CARI')]"
+
+_NAME_SUFFIX_RE = re.compile(r"\s*(?:buka di tab baru|opens? in (?:a )?new tab)\s*$", re.IGNORECASE)
+_MAP_SUFFIX_RE = re.compile(r"\s*(?:lihat di peta|view on map)\s*$", re.IGNORECASE)
 
 
 def _first_attr(item: Page, selectors: tuple[str, ...], attr: str) -> str | None:
@@ -61,11 +100,14 @@ def _text(item: Page, selector: str) -> str | None:
     el = item.query_selector(selector)
     if not el:
         return None
-    try:
-        text = el.inner_text().strip()
-    except Exception:
-        return None
-    return text or None
+    for getter in (el.inner_text, el.text_content):
+        try:
+            text = (getter() or "").strip()
+        except Exception:
+            continue
+        if text:
+            return text
+    return None
 
 
 def _absolutize_agoda(url: str | None) -> str | None:
@@ -94,59 +136,91 @@ def _first_attr_text(item: Page, selectors: tuple[str, ...]) -> str | None:
     return None
 
 
+def split_agoda_address(address: str | None) -> tuple[str | None, str | None]:
+    """Pisahkan teks lokasi Agoda ("Legian, Bali - Lihat di peta") -> (subdistrict, regency)."""
+    if not address:
+        return None, None
+    primary = re.split(r"\s+[-–·|]\s+", address.strip(), maxsplit=1)[0]
+    primary = _MAP_SUFFIX_RE.sub("", primary).strip(" ,-")
+    if not primary:
+        return None, None
+    parts = [p.strip() for p in primary.split(",") if p.strip()]
+    if len(parts) >= 2:
+        return parts[0], parts[1]
+    return parts[0], None
+
+
+def _extract_stars(item: Page) -> float | None:
+    for sel in SEL_STARS:
+        for element in item.query_selector_all(sel):
+            candidates = []
+            try:
+                aria = element.get_attribute("aria-label")
+                if aria:
+                    candidates.append(aria)
+            except Exception:
+                pass
+            try:
+                text = element.text_content()
+                if text:
+                    candidates.append(text)
+            except Exception:
+                pass
+            for candidate in candidates:
+                stars = parse_stars_from_text(candidate)
+                if stars is not None:
+                    return stars
+    return None
+
+
 def extract_card(item: Page, q: SearchQuery) -> dict | None:
     """Ekstrak satu kartu Agoda. Return None bila field minimum tidak ada."""
-    if not item.query_selector(SEL_CARD_CONTENT):
+    card_content = item.query_selector(SEL_CARD_CONTENT)
+    if not card_content:
         return None
 
     row = empty_row(PLATFORM, q)
 
-    sr_el = item.query_selector(SEL_NAME)
-    if not sr_el:
+    raw_name = _first_attr_text(item, SEL_NAME)
+    if not raw_name:
         return None
-    raw_name = (sr_el.text_content() or "").strip()
-    hotel_name = raw_name.replace(" buka di tab baru", "").strip()
+    hotel_name = _NAME_SUFFIX_RE.sub("", raw_name).strip()
     if not hotel_name:
         return None
     row["hotel_name"] = hotel_name
 
-    card_content = item.query_selector(SEL_CARD_CONTENT)
-    hotel_id = card_content.get_attribute("property-id") if card_content else None
+    hotel_id = card_content.get_attribute("property-id") or item.get_attribute("data-hotelid")
     if not hotel_id:
         return None
     row["platform_hotel_id"] = str(hotel_id).strip()
 
-    # Lokasi opsional: jangan buang hotel bila formatnya tak terduga.
-    address = None
-    if item.query_selector(SEL_AREA):
-        address = _text(item, SEL_AREA_FULL)
-    if address:
-        full_address = address.split(" - ")[0].strip()
-        parts = [p.strip() for p in full_address.split(",") if p.strip()]
-        if len(parts) >= 2:
-            row["subdistrict"] = parts[0]
-            row["regency"] = parts[1]
-        else:
-            row["subdistrict"] = full_address or None
+    # Lokasi dari atribut semantik langsung (tanpa class hash styled-components).
+    address = _first_attr_text(item, SEL_AREA)
+    subdistrict, regency = split_agoda_address(address)
+    row["subdistrict"] = subdistrict
+    row["regency"] = regency
 
-    for element in item.query_selector_all(SEL_STARS):
-        try:
-            text = element.text_content() or ""
-        except Exception:
-            continue
-        if "bintang dari 5" in text:
-            row["hotel_stars"] = parse_stars(text)
-            break
+    row["hotel_stars"] = _extract_stars(item)
 
-    row["review_count"] = parse_count(_text(item, SEL_REVIEW))
-    row["guest_score"] = parse_score(_text(item, SEL_SCORE))
+    review_text = _first_attr_text(item, SEL_REVIEW_BLOCK)
+    guest_score, review_count = parse_review_block(review_text)
+    if guest_score is None:
+        guest_score = parse_score(_first_attr_text(item, SEL_SCORE_DIRECT))
+    if review_count is None and review_text:
+        for line in review_text.splitlines():
+            if any(kw in line.lower() for kw in ("ulasan", "review", "penilaian")):
+                review_count = parse_count(line)
+                if review_count is not None:
+                    break
+    row["guest_score"] = guest_score
+    row["review_count"] = review_count
 
-    final_price = parse_price(_text(item, SEL_FINAL))
+    final_price = parse_price(_first_attr_text(item, SEL_FINAL))
     row["final_price"] = final_price
     row["list_price"] = parse_price(_first_attr_text(item, SEL_LIST))
 
-    row["booking_url"] = _absolutize_agoda(_first_attr(item, SEL_LINK, "href"))
-    row["image_url"] = _absolutize_image(_first_attr(item, (SEL_IMAGE,), "src"))
+    row["booking_url"] = clean_booking_url(_absolutize_agoda(_first_attr(item, SEL_LINK, "href")))
+    row["image_url"] = _absolutize_image(_first_attr(item, SEL_IMAGE, "src"))
 
     if not row["final_price"] or not row["platform_hotel_id"] or not row["hotel_name"]:
         return None
@@ -178,7 +252,7 @@ def scroll_and_collect(page: Page, q: SearchQuery) -> list[dict]:
     for item in items:
         try:
             item.scroll_into_view_if_needed()
-            page.wait_for_timeout(500)
+            page.wait_for_timeout(300)
         except Exception:
             continue
         try:
@@ -187,10 +261,7 @@ def scroll_and_collect(page: Page, q: SearchQuery) -> list[dict]:
             print(f"[agoda] extract gagal: {exc}")
             continue
         if row:
-            try:
-                rows.append(validate_row(row))
-            except (ValueError, TypeError) as exc:
-                print(f"[agoda] skip kartu: {exc}")
+            rows.append(row)
     return rows
 
 

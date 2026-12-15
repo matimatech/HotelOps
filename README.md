@@ -5,7 +5,7 @@
 ---
 
 ## 🔗 Live Demo
-> 🚧 Coming soon — Streamlit dashboard akan tersedia setelah pipeline selesai
+> 🚧 Coming soon — Dashboard FastAPI + Jinja2 akan tersedia setelah pipeline selesai
 
 ---
 
@@ -50,28 +50,30 @@ Tools seperti **OTA Insight** atau **RateGain** memang bisa menjawab pertanyaan 
                        │ Playwright (browser automation)
                        ▼
 ┌─────────────────────────────────────────────────────────┐
-│                  ORCHESTRATION                          │
-│         Airflow DAG + GitHub Actions (daily)            │
+│                BRONZE (IMMUTABLE RAW)                   │
+│       data/raw/*.csv + DuckDB bronze.raw_prices         │
 └──────────────────────┬──────────────────────────────────┘
-                       │ Raw JSON/CSV
+                       │ hotelops load + dbt-duckdb
                        ▼
 ┌─────────────────────────────────────────────────────────┐
-│                 DATA WAREHOUSE                          │
-│              MotherDuck (DuckDB cloud)                  │
+│            SILVER & IDENTITY RESOLUTION                 │
+│     dbt staging → int_hotels_unified + hotel_xwalk      │
 └──────────────────────┬──────────────────────────────────┘
-                       │ SQL transformation
+                       │ rapidfuzz + dbt marts
                        ▼
 ┌─────────────────────────────────────────────────────────┐
-│               DATA TRANSFORMATION                       │
-│                 dbt (staging → mart)                    │
+│                   GOLD (MARTS)                          │
+│   DuckDB lokal / MotherDuck (mart_rate_parity, trend)   │
 └──────────────────────┬──────────────────────────────────┘
-                       │ Clean data
+                       │ Read marts only
                        ▼
 ┌─────────────────────────────────────────────────────────┐
-│                   DASHBOARD                             │
-│                Streamlit (web app)                      │
+│                   DASHBOARD BI                          │
+│                 FastAPI + Jinja2                        │
 └─────────────────────────────────────────────────────────┘
 ```
+
+Detail rancangan end-to-end tersedia di [`docs/architecture-plan.md`](docs/architecture-plan.md).
 
 ---
 
@@ -80,11 +82,11 @@ Tools seperti **OTA Insight** atau **RateGain** memang bisa menjawab pertanyaan 
 | Layer | Tool | Fungsi |
 |---|---|---|
 | Scraping | Python + Playwright | Otomasi browser untuk ambil data harga |
-| Orkestrasi | Apache Airflow | Scheduling & monitoring pipeline harian |
-| CI/CD | GitHub Actions | Trigger otomatis scraping setiap hari |
-| Data Warehouse | MotherDuck | Penyimpanan & query data cloud |
-| Transformasi | dbt | Cleaning, modeling, dan testing data |
-| Dashboard | Streamlit | Visualisasi & presentasi insight |
+| CLI & Orkestrasi | `hotelops` CLI + cron / GitHub Actions | Eksekusi & penjadwalan pipeline harian |
+| Data Warehouse | DuckDB (lokal) / MotherDuck (cloud) | Penyimpanan & query analitik |
+| Transformasi | dbt-duckdb | Cleaning, modeling (Bronze → Silver → Gold), dan testing |
+| Entity Resolution | RapidFuzz (`hotel_xwalk`) | Pencocokan hotel yang sama lintas platform |
+| Dashboard | FastAPI + Jinja2 | Visualisasi & presentasi insight dari layer Gold |
 
 ---
 
@@ -113,25 +115,28 @@ Tools seperti **OTA Insight** atau **RateGain** memang bisa menjawab pertanyaan 
 
 ## 🗂️ Struktur Data
  
-### Kolom Output Scraper
- 
+### Kolom Output Scraper (Bronze Contract)
+
 | Kolom | Tipe | Keterangan |
 |---|---|---|
+| `platform` | VARCHAR | Nama platform (`agoda` / `traveloka` / `tiket`) |
+| `platform_hotel_id` | VARCHAR | ID unik hotel di platform terkait |
 | `hotel_name` | VARCHAR | Nama hotel |
-| `hotel_price` | BIGINT | Harga final per malam (IDR) |
-| `hotel_rating` | INTEGER | Klasifikasi bintang hotel (1–5) |
-| `guest_score` | FLOAT | Nilai rata-rata dari review tamu (0–10) |
+| `final_price` | BIGINT | Harga final per malam (IDR) |
+| `list_price` | BIGINT | Harga coret / sebelum diskon (IDR, opsional) |
+| `hotel_stars` | FLOAT | Klasifikasi bintang hotel (0.5–5.0) |
+| `guest_score` | FLOAT | Nilai rata-rata ulasan tamu (0–10) |
 | `review_count` | INTEGER | Jumlah ulasan tamu |
 | `subdistrict` | VARCHAR | Kecamatan / area hotel |
 | `regency` | VARCHAR | Kota / kabupaten hotel |
-| `agoda_property_id` | VARCHAR | ID unik hotel di platform Agoda |
-| `booking_url` | VARCHAR | URL halaman hotel di platform |
+| `booking_url` | VARCHAR | URL kanonikal halaman hotel |
 | `image_url` | VARCHAR | URL foto utama hotel |
-| `platform` | VARCHAR | Nama platform (`agoda` / `traveloka` / `tiket`) |
 | `city_search` | VARCHAR | Kota yang digunakan saat pencarian |
 | `check_in_date` | DATE | Tanggal check-in yang di-scrape |
 | `check_out_date` | DATE | Tanggal check-out (selalu H+1 dari check-in) |
 | `scraped_at` | TIMESTAMP | Waktu scraping dijalankan |
+| `run_id` | VARCHAR | UUID unik per eksekusi scrape |
+| `source_file` | VARCHAR | Path file CSV sumber |
 
 ---
 
@@ -159,32 +164,24 @@ dbt/
 ## 📁 Struktur Proyek
 
 ```
-hotelops/
-├── scrapers/
-│   ├── agoda/
-│   │   ├── scraper.py
-│   │   └── parser.py
-│   ├── traveloka/
-│   │   ├── scraper.py
-│   │   └── parser.py
-│   ├── tiket/
-│   │   ├── scraper.py
-│   │   └── parser.py
-│   └── utils/
-│       ├── logger.py
-│       └── retry.py
-├── dags/
-│   └── hotelops_pipeline.py      ← Airflow DAG
-├── dbt/
-│   ├── models/
-│   └── dbt_project.yml
-├── dashboard/
-│   └── app.py                    ← Streamlit app
-├── .github/
-│   └── workflows/
-│       └── daily_scrape.yml      ← GitHub Actions
-├── requirements.txt
-├── docker-compose.yml            ← untuk Airflow lokal
+HotelOps/
+├── hotelops/
+│   ├── cli.py                    ← CLI (`hotelops scrape`, dst.)
+│   ├── config.py                 ← Konfigurasi dari `.env`
+│   ├── dates.py                  ← Formatter tanggal per platform
+│   ├── parse.py                  ← Parser harga, rating, ulasan, normalisasi nama
+│   └── scrapers/
+│       ├── base.py               ← Kontrak tunggal (BRONZE_COLUMNS, validasi, runner)
+│       ├── stealth.py            ← Helper stealth & jeda interaksi
+│       ├── agoda.py
+│       ├── traveloka.py
+│       └── tiket.py
+├── docs/
+│   └── architecture-plan.md      ← Rencana arsitektur & milestone M1–M6
+├── tests/                        ← Unit test (`pytest`)
+├── data/
+│   └── raw/                      ← Output CSV mentah per run
+├── pyproject.toml
 └── README.md
 ```
 
@@ -201,36 +198,23 @@ cd HotelOps
 ### 2. Install Dependencies
 ```bash
 uv sync
-playwright install chromium
+uv run playwright install chromium
 ```
 
 ### 3. Setup Environment Variables
 ```bash
 cp .env.example .env
-# Isi MOTHERDUCK_TOKEN di file .env
+# Sesuaikan konfigurasi (HOTELOPS_DB_PATH, HOTELOPS_HEADLESS, HOTELOPS_CITIES, MOTHERDUCK_TOKEN)
 ```
 
-### 4. Jalankan Scraper Manual (e.g Agoda)
+### 4. Jalankan Scraper via CLI
 ```bash
-uv run -m scrapers/agoda/scraper.py
+uv run hotelops scrape --platform agoda --city Bali --max-pages 1
 ```
 
-### 5. Jalankan Airflow (via Docker)
+### 5. Jalankan Unit Test
 ```bash
-docker-compose up -d
-# Buka http://localhost:8080
-```
-
-### 6. Jalankan dbt
-```bash
-cd dbt
-dbt run
-dbt test
-```
-
-### 7. Jalankan Dashboard
-```bash
-streamlit run dashboard/app.py
+uv run pytest
 ```
 
 ---
@@ -251,15 +235,15 @@ Dashboard terdiri dari 3 halaman utama:
 
 ## 📈 Progress
 
-- [x] Scraper Agoda selesai
-- [ ] Scraper Traveloka
-- [ ] Scraper Tiket.com
-- [ ] Setup MotherDuck & schema database
-- [ ] dbt models (staging → mart)
-- [ ] Airflow DAG
-- [ ] GitHub Actions workflow
-- [ ] Streamlit dashboard
-- [ ] Deploy dashboard (Streamlit Cloud)
+- [x] Kontrak scraper tunggal & CLI `hotelops scrape`
+- [x] Scraper Agoda (v2)
+- [ ] Stabilisasi scraper Traveloka & Tiket.com
+- [ ] M1: DuckDB ingest (`db.py`, `ingest.py`) & `meta.scrape_run`
+- [ ] M2: dbt Silver models (`staging` → `int_hotels_unified`)
+- [ ] M3: Entity resolution (`hotel_xwalk`) & `mart_rate_parity`
+- [ ] M4: Mart tren harga & market overview
+- [ ] M5: Dashboard FastAPI + Jinja2
+- [ ] M6: Pipeline otomatis & monitoring freshness
 
 ---
 

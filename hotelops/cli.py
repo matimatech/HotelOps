@@ -15,8 +15,6 @@ from datetime import date, datetime
 from pathlib import Path
 from uuid import uuid4
 
-import pandas as pd
-
 from .config import load_settings
 from .dates import checkin_checkout
 from .scrapers.base import (
@@ -106,7 +104,9 @@ class CsvSink:
         if ok and self._count > 0:
             os.replace(self.tmp_path, self.path)
             return self.path
-        # gagal/0 baris: sisakan .tmp untuk inspeksi, jangan menimpa output valid
+        if self._count == 0:
+            self.tmp_path.unlink(missing_ok=True)
+        # gagal tapi ada baris parsial: sisakan .tmp untuk inspeksi, jangan menimpa output valid
         return None
 
     def abort(self) -> None:
@@ -117,6 +117,8 @@ class CsvSink:
         except Exception:
             pass
         self._fh = None
+        if self._count == 0:
+            self.tmp_path.unlink(missing_ok=True)
 
 
 
@@ -138,7 +140,7 @@ def cmd_scrape(args: argparse.Namespace) -> int:
     else:
         check_in, check_out = checkin_checkout()
     out_dir = Path(args.out_dir)
-    headless = not args.headed
+    headless = False if args.headed else settings.headless
 
     failures = 0
     for platform in platforms:

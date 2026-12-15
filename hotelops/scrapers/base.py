@@ -126,6 +126,18 @@ def validate_row(row: dict) -> dict:
         if cleaned.get(key) is not None:
             cleaned[key] = int(cleaned[key])
 
+    if cleaned.get("hotel_stars") is not None and not (0.5 <= cleaned["hotel_stars"] <= 5.0):
+        cleaned["hotel_stars"] = None
+    if cleaned.get("guest_score") is not None and not (0.0 <= cleaned["guest_score"] <= 10.0):
+        cleaned["guest_score"] = None
+    if cleaned.get("review_count") is not None and cleaned["review_count"] < 0:
+        cleaned["review_count"] = None
+
+    check_in = cleaned.get("check_in_date")
+    check_out = cleaned.get("check_out_date")
+    if isinstance(check_in, date) and isinstance(check_out, date) and check_out <= check_in:
+        raise ValueError("check_out_date <= check_in_date")
+
     cleaned["final_price"] = int(cleaned["final_price"])
     if cleaned.get("list_price") is not None:
         cleaned["list_price"] = int(cleaned["list_price"])
@@ -262,6 +274,16 @@ def run_scraper(
         raise ScrapeError(
             f"{platform}: 0 baris valid untuk {q.city} ({q.check_in}..{q.check_out}); "
             f"skipped={sum(skipped.values())}"
+        )
+
+    empty_fields = [
+        col
+        for col in ("guest_score", "review_count", "subdistrict")
+        if all(r.get(col) is None for r in rows)
+    ]
+    if empty_fields:
+        print(
+            f"[{platform}] PERINGATAN: kolom 100% kosong (periksa selector): {', '.join(empty_fields)}"
         )
     return rows
 

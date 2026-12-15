@@ -13,7 +13,15 @@ import random
 from playwright.sync_api import Page
 
 from ..dates import fmt_long_day
-from ..parse import parse_count, parse_price, parse_score, parse_stars
+from ..parse import (
+    clean_booking_url,
+    parse_count,
+    parse_price,
+    parse_review_block,
+    parse_score,
+    parse_stars,
+    parse_stars_from_text,
+)
 from .base import (
     SearchQuery,
     SelectorError,
@@ -97,7 +105,7 @@ def extract_card(item: Page, q: SearchQuery) -> dict | None:
         return None
     row["hotel_name"] = name
 
-    booking_url = _absolutize_tiket(_attr(item, SEL_LINK, "href"))
+    booking_url = clean_booking_url(_absolutize_tiket(_attr(item, SEL_LINK, "href")))
     if not booking_url:
         return None
     row["booking_url"] = booking_url
@@ -120,9 +128,15 @@ def extract_card(item: Page, q: SearchQuery) -> dict | None:
     except Exception:
         pass
 
-    row["hotel_stars"] = parse_stars(_text(item, ("[data-testid='star-rating']",))) or parse_stars(card_text)
-    row["guest_score"] = parse_score(_text(item, ("[data-testid='review-score']",)))
-    row["review_count"] = parse_count(_text(item, ("[data-testid='review-count']",)))
+    row["hotel_stars"] = parse_stars(_text(item, ("[data-testid='star-rating']",))) or parse_stars_from_text(card_text)
+    score = parse_score(_text(item, ("[data-testid='review-score']",)))
+    count = parse_count(_text(item, ("[data-testid='review-count']",)))
+    if score is None or count is None:
+        fb_score, fb_count = parse_review_block(card_text)
+        score = score if score is not None else fb_score
+        count = count if count is not None else fb_count
+    row["guest_score"] = score
+    row["review_count"] = count
 
     image = _attr(item, SEL_IMAGE, "src")
     if image and image.startswith("//"):

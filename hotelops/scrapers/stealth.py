@@ -1,37 +1,27 @@
-"""Helper anti-deteksi — satu-satunya sumber helper stealth di proyek ini.
-
-Dipindahkan apa adanya dari `scrapers/utils/util.py`.
-"""
+"""Helper anti-deteksi — satu-satunya sumber helper stealth di proyek ini."""
 
 import random
 import time
 
 from playwright.sync_api import BrowserContext
 
-# Daftar User-Agent agar terlihat seperti manusia
-USER_AGENTS = [
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/116.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/116.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:109.0) Gecko/20100101 Firefox/117.0",
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Safari/605.1.15",
-]
-
 
 def apply_stealth_mode(context: BrowserContext):
-    """Versi synchronous untuk menyembunyikan identitas bot."""
-    ua = random.choice(USER_AGENTS)
+    """Konfigurasi stealth yang konsisten dengan fingerprint Chromium aktual.
 
+    Menghindari override User-Agent lawas atau `navigator.platform` yang bentrok
+    dengan Sec-CH-UA / TLS fingerprint Chromium (penyebab umum blokir WAF).
+    """
     context.add_init_script("""
         Object.defineProperty(navigator, 'webdriver', {
             get: () => undefined
         });
-        Object.defineProperty(navigator, 'plugins', {get: () => [1, 2, 3]});
-        Object.defineProperty(navigator, 'languages', {get: () => ['id-ID', 'id', 'en-US']});
-        Object.defineProperty(navigator, 'platform', {get: () => 'Win32'});
+        Object.defineProperty(navigator, 'languages', {
+            get: () => ['id-ID', 'id', 'en-US', 'en']
+        });
     """)
 
     context.set_extra_http_headers({
-        "User-Agent": ua,
         "Accept-Language": "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7",
     })
 
